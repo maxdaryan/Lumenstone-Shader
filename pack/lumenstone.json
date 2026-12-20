@@ -1,8 +1,8 @@
 {
-  "format": 5,
+  "format": 6,
   "name": "Lumenstone",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "minecraft": "26.3",
   "backend": "metal",
-  "kernels": ["overlay", "gatherGlass", "spreadGlass", "traceWorld", "resolve", "scatterThin", "waterVolume", "waterApply"]
+  "kernels": ["overlay", "gatherGlass", "spreadGlass", "traceWorld", "resolve", "scatterThin", "waterVolume", "waterApply", "sampleAir", "diffuseBloom", "finishWorld"]
 }

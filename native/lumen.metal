@@ -28,7 +28,7 @@ kernel void overlay(texture2d<float,access::read_write> color [[texture(0)]],
 
 struct Uniforms {
     float4x4 inverse, previous;
-    float4 camera, motion, origin, settings, lights, quality, misc, grid, tuning, features, handPos[2], handRGB[2], scatter, skin[16], fog, medium, optics;
+    float4 camera, motion, origin, settings, lights, quality, misc, grid, tuning, features, handPos[2], handRGB[2], scatter, skin[16], fog, medium, optics, film, air;
 };
 struct Voxel { uint data, rgb, source, second; };
 bool insideGrid(int3 c) { return all(uint3(c)<64u); }
@@ -175,9 +175,24 @@ bool hitsMask(device const uint *record,float3 o,float3 v,float lo,float hi) {
 
 float3 glassColor(uint color) {
     float3 dye=spectrum(color);
-    // Preserve clear/white transmission and optical density for black glass.
+    // The registry stores display RGB. Use a linear filter so a white
+    // reflection retains the dye's hue after display conversion. Density
+    // separates the four neutral dyes, including transmissive black.
     float peak=max3(dye.r,dye.g,dye.b);
-    return mix(float3(.032f),pow(dye/max(.35f,peak),float3(1.48f)),.96f)*(.6f+.4f*peak);
+    if(peak-min3(dye.r,dye.g,dye.b)<.05f) return .96f*pow(peak,1.36f);
+    float3 ratio=dye/peak;
+    return (.009f+.96f*ratio*ratio)*(.59f+.41f*peak);
+}
+
+// Grass and other cutout plants share the mask table and traversal.
+// With both enabled the existing fast path requires no extra mask lookup.
+bool plantEnabled(device const Voxel *grid,uint word,constant Uniforms &u) {
+    uint excluded=uint(u.optics.z)&48u;
+    if(!excluded) return true;
+    uint index=(word>>1)&511u;
+    if((word&0x0f000000u) || !index) return !(excluded&32u);
+    device const uint *masks=(device const uint *)(grid+262144)+65536;
+    return !(masks[masks[index]]&excluded);
 }
 
 // RGB is transmittance. Alpha distinguishes opaque hits from a colored filter.
@@ -220,7 +235,7 @@ float4 beam(device const Voxel *grid,float3 pos,float3 v,float limit,constant Un
             if(localLight && kind==2) tint*=.72f;
             if(kind==3 && (word&0x0f000000u)==0 && (flags&2u) && (!skipFirstPlant || enter>0)) {
                 uint index=(word>>1)&511u;
-                if(index) {
+                if(index && plantEnabled(grid,word,u)) {
                     device const uint *masks=(device const uint *)(grid+262144)+65536;
                     float3 offset=float3((float((word>>10)&31u)-15.f)/60.f,
                                         -float((word>>20)&15u)/75.f,
@@ -245,6 +260,14 @@ float3 transmit(device const Voxel *grid,float3 pos,float3 v,float limit,constan
     // Diffuse paths already sample the larger solid geometry. Avoid adding
     // a grid traversal to each bounce in scenes containing only grass.
     return beam(grid,pos,v,limit,u,localLight,false,localLight).rgb;
+}
+
+// Handheld items light every near-facing surface. Give the source a
+// broader spectrum before transmission, so dyed glass still filters each
+// channel and the receiver's own hue survives under a single torch.
+float3 handEnergy(float3 source) {
+    float l=dot(source,float3(.26f,.59f,.15f));
+    return mix(source,float3(l),.34f);
 }
 
 // The two fields track different quantities. Loss attenuates the existing
@@ -276,7 +299,7 @@ kernel void gatherGlass(constant Uniforms &u [[buffer(0)]],
         } else {
             if(u.features.z==0 || u.handPos[j-2].w<=0) continue;
             light=u.handPos[j-2].xyz;
-            energy=u.handRGB[j-2].xyz;
+            energy=handEnergy(u.handRGB[j-2].xyz);
             radius=u.handPos[j-2].w;
         }
         float d=distance(light,p);
@@ -393,7 +416,7 @@ float volumeWeight(float3 p) {
     return smoothstep(.5f,8.f,min3(edge.x,edge.y,edge.z));
 }
 float3 localIrradiance(device const Voxel *grid,device const GlassLight *glass,float3 pos,float3 n,constant Uniforms &u,
-                       thread float3 &absorption) {
+                       thread float3 &absorption,thread float &handFill) {
     float4 filter=0;
     float2 placed=0, held=0;
     float3 rgb=0, ambientLight=0;
@@ -414,9 +437,10 @@ float3 localIrradiance(device const Voxel *grid,device const GlassLight *glass,f
         }
     }
     rgb*=volumeWeight(pos-u.grid.xyz);
+    float3 carried=0;
     if(u.features.z>0) for(uint i=0;i<2;i++)
         if(u.handPos[i].w>0)
-            rgb+=5.f*localPoint(grid,pos,n,u.handPos[i].xyz,u.handRGB[i].xyz,u.handPos[i].w,u,filter,held);
+            carried+=4.85f*localPoint(grid,pos,n,u.handPos[i].xyz,handEnergy(u.handRGB[i].xyz),u.handPos[i].w,u,filter,held);
     // Color the corresponding portion of the existing light map as well as
     // the newly traced light. Normalize mixed sources, including unfiltered ones.
     absorption=.94f*filter.rgb/max(.19f,filter.w)*volumeWeight(pos-u.grid.xyz);
@@ -439,7 +463,19 @@ float3 localIrradiance(device const Voxel *grid,device const GlassLight *glass,f
     rgb+=ambientLight*edge*(1-.84f*occluded);
     absorption=mix(absorption,float3(1),.72f*occluded*edge);
     // Compress overlapping point/hand lights together, preserving their hue.
+    // Keep colors separate even where the baked lightmap is bright.
+    if(u.air.x>0) {
+        float3 chroma=max(rgb-dot(rgb,float3(.22f,.69f,.09f)),0.f);
+        rgb+=u.air.x*(.27f*rgb+.65f*chroma+.36f*ambientLight*edge*(1.f-occluded));
+    }
+    // Apply voxel saturation only to placed light. Keep the hand fill
+    // separate until after that step and share its budget across both hands.
     float peak=max3(rgb.r,rgb.g,rgb.b);
+    float handPeak=max3(carried.r,carried.g,carried.b);
+    handFill=smoothstep(.015f,.52f,handPeak);
+    carried/=1.f+.17f*max(0.f,handPeak-1.18f)+.18f*peak;
+    rgb+=carried;
+    peak=max3(rgb.r,rgb.g,rgb.b);
     return rgb/(1.f+.24f*max(0.f,peak-1.25f));
 }
 
@@ -485,7 +521,11 @@ float3 polish(instance_acceleration_structure world,device const FaceTable *face
         if(facing>0) facing*=visibility(world,h,sun,u.origin.w);
         uint cell=voxelAt(grid,int3(floor(h-hit.n*.012f-u.grid.xyz)));
         float3 emission=((cell>>24)&15u)>0 ? spectrum(cell) : hit.albedo;
-        env=hit.albedo*day*(.17f+.75f*facing)+2*hit.emission*emission;
+        // Light can cross a different window on its way to the object
+        // than on the return path from the object to the mirror.
+        float3 key=facing;
+        if(facing>0 && u.features.w>0) key*=transmit(grid,h,sun,u.origin.w,u,false);
+        env=hit.albedo*day*(.17f+.75f*key)+2*hit.emission*emission;
     }
     env*=transmit(grid,p,r,hit.distance>0?hit.distance-.005f:u.origin.w,u,false);
     float horizon=1.f-smoothstep(0.f,.75f*m.roughness,abs(r.y));
@@ -511,7 +551,7 @@ float3 polish(instance_acceleration_structure world,device const FaceTable *face
                 radius=11.5f;
             } else {
                 if(u.features.z==0 || u.handPos[i-2].w<=0) continue;
-                center=u.handPos[i-2].xyz; energy=u.handRGB[i-2].xyz; radius=u.handPos[i-2].w;
+                center=u.handPos[i-2].xyz; energy=handEnergy(u.handRGB[i-2].xyz); radius=u.handPos[i-2].w;
             }
             float3 l=center-p;
             float dist=length(l);
@@ -522,7 +562,8 @@ float3 polish(instance_acceleration_structure world,device const FaceTable *face
                   transmit(grid,p,l,dist-.005f,u,true);
         }
     }
-    return spec/(1.f+spec);
+    // One highlight shoulder preserves the transmitted channel ratios.
+    return spec/(1.f+max3(spec.r,spec.g,spec.b));
 }
 
 kernel void traceWorld(instance_acceleration_structure world [[buffer(0)]],
@@ -576,7 +617,8 @@ kernel void traceWorld(instance_acceleration_structure world [[buffer(0)]],
     }
     float3 sky=float3(.44f,.63f,1)*(.02f*u.misc.z+.55f*day);
     float3 absorption=0;
-    float3 local=localIrradiance(grid,glass,pos,first.n,u,absorption);
+    float handFill=0;
+    float3 local=localIrradiance(grid,glass,pos,first.n,u,absorption,handFill);
     float4 result=0;
     uint finish=(cell&0xff800000u)==0x80000000u ? (cell>>8)&255u : 0;
     float rayDistance=0;
@@ -588,8 +630,25 @@ kernel void traceWorld(instance_acceleration_structure world [[buffer(0)]],
         float shade=1;
         float3 directFilter=0, windowLight=0;
         if(day*ndl>0 && first.emission==0) {
-            float visible=u.lights.x>0 ? visibility(world,pos,l,u.origin.w) : 1;
-            float4 filter=visible>0 ? beam(grid,pos,l,u.origin.w,u,false,false) : float4(1);
+            // Integrate coverage within the receiver pixel. Keep the
+            // primary depth, material and history coordinates stationary.
+            float3 origin=pos;
+            if(beauty && u.lights.x>0 && u.settings.w>0 && u.tuning.y>0 &&
+               ((u.motion.w>0 && u.tuning.x>=4) || spp>1)) {
+                float2 offset=(blue(pixel,sampleFrame,6)-.5f)*u.tuning.y;
+                float2 uv=(float2(q)+.5f)/outputSize+offset/max(size,.68f*outputSize);
+                float3 delta=unpack(z,uv,u)-rel;
+                // Project the offset onto the tangent plane, bounded at
+                // grazing angles and at the edge of the receiving block.
+                delta+=dir*(dot(first.n,delta)/max(.08f,-dot(first.n,dir)));
+                delta-=first.n*dot(first.n,delta);
+                float3 inside=fract(pos-first.n*.012f);
+                float3 room=select(inside,1.f-inside,delta>0);
+                float3 scale=room/max(abs(delta),float3(.000001f));
+                origin+=delta*min(1.f,.98f*min3(scale.x,scale.y,scale.z));
+            }
+            float visible=u.lights.x>0 ? visibility(world,origin,l,u.origin.w) : 1;
+            float4 filter=visible>0 ? beam(grid,origin,l,u.origin.w,u,false,false) : float4(1);
             if(u.lights.x>0) {
                 visible*=min(filter.w,1.f);
                 float contrast=mix(.66f*sqrt(ndl),.91f*smoothstep(0.f,.16f,ndl),u.scatter.w);
@@ -644,12 +703,24 @@ kernel void traceWorld(instance_acceleration_structure world [[buffer(0)]],
             float3 v=normalize(mix(reflect(dir,first.n),cosineSample(first.n,blue(pixel,sampleFrame,5)),rough*rough));
             Surface h=castRay(world,faces,pos,v,u.origin.w);
             rayDistance=h.distance;
-            indirect+=.18f*(h.distance>0?h.albedo*(.22f+day+3*h.emission*u.lights.w):
-                       sky*transmit(grid,pos,v,u.origin.w,u,false));
+            // Both reflected terrain and sky see the intervening glass.
+            // Stop at the first solid so glass behind it never colors the hit.
+            float3 reflected=h.distance>0 ? h.albedo*(.22f+day+3*h.emission*u.lights.w) : sky;
+            float limit=h.distance>0 ? max(.0f,h.distance-.001f) : u.origin.w;
+            indirect+=.18f*reflected*transmit(grid,pos,v,limit,u,false);
         }
         // Alpha carries achromatic shadowing. The signed RGB term preserves
         // channel-specific absorption through the history and bilateral filter.
         float3 direct=shade+.85f*directFilter;
+        if(u.film.x>0 && u.misc.z>0 && day>0 && u.medium.x==0) {
+            float dusk=1-smoothstep(.03f,.61f,sun.y);
+            float3 key=mix(float3(1.13f,1.025f,.87f),float3(1.54f,.84f,.46f),dusk);
+            float3 fill=float3(.71f,.90f,1.19f);
+            float amount=day*u.film.x*smoothstep(.025f,.29f,shade);
+            float3 balance=mix(fill,key,smoothstep(.02f,.6f,ndl));
+            direct*=mix(float3(1),balance,amount);
+            windowLight*=mix(float3(1),key,u.film.x);
+        }
         // Avoid washing out a fully occluded patch with the approximate sky term.
         indirect*=mix(1.f,.55f+.45f*shade,u.scatter.w);
         result+=float4(indirect+local+windowLight+((1-absorption)*direct-shade)/.56f,shade);
@@ -673,7 +744,9 @@ kernel void traceWorld(instance_acceleration_structure world [[buffer(0)]],
         }
     }
     // View-dependent highlights must not trail with the diffuse history.
-    // In Beauty only, the otherwise unused distance channel carries RGB8.
+    // In Beauty the distance slot carries visible hand coverage on
+    // ordinary blocks. Negative values remain reserved for mineral glints.
+    if(beauty) rayDistance=handFill;
     if(beauty && finish>0 && u.optics.y>0) {
         float3 spec=polish(world,faces,grid,u,pos,first.n,-dir,finish,sun,day);
         uint3 rgb=uint3(round(sqrt(saturate(spec))*255.f));
@@ -707,6 +780,42 @@ float3 darkDiffuse(device const Voxel *grid,float3 point,float3 n,float3 base) {
     return (value>>24)>127 ? linearRGB(spectrum(value)) : base*1.5f;
 }
 
+// Near noon a wall may cast a shadow narrower than one trace sample.
+// Integrate that silhouette across the actual floor pixel. The existing
+// sun moves in XY, so only the adjoining column on the sun side can
+// contribute to this short contact. Partial shapes use the traced result.
+float contactCoverage(device const Voxel *grid,constant Uniforms &u,float3 p,
+                      float3 rel,float2 uv,float z,float2 dims) {
+    float x=-sin(u.camera.w), y=cos(u.camera.w);
+    if(y<.85f || abs(x)<.00001f || abs(rel.y)<.02f || !insideGrid(int3(floor(p)))) return 0;
+    float gap=x>0 ? 1.f-fract(p.x) : fract(p.x);
+    if(gap>min(.32f,8.f*abs(x)/y+.08f)) return 0;
+    int3 c=int3(floor(p))+int3(x>0?1:-1,0,0);
+    uint wall=voxelAt(grid,c);
+    if((wall&0x80000000u)==0) return 0;
+    // Reject a disconnected column if the ray crosses into another cell
+    // before reaching the wall. This refinement only fills contact gaps.
+    int h=1;
+    while(h<8 && (voxelAt(grid,c+int3(0,h,0))&0x80000000u)) ++h;
+    float height=float(h)-fract(p.y);
+    float reach=height*abs(x)/y;
+    float3 dx=unpack(z,uv+float2(1.f/dims.x,0),u)-rel;
+    float3 dy=unpack(z,uv+float2(0,1.f/dims.y),u)-rel;
+    float footprint=abs(dx.x-dx.y*rel.x/rel.y)+abs(dy.x-dy.y*rel.x/rel.y);
+    float width=.5f*clamp(footprint,.0001f,.14f)+u.lights.y*height*.72f;
+    float coverage=smoothstep(-width,width,reach-gap)-smoothstep(-width,width,-gap);
+    return coverage*saturate(u.quality.w)*u.misc.z*mix(.66f*sqrt(y),.91f,u.scatter.w);
+}
+
+// Remove the warm direct component where the sun is blocked. Diffuse
+// skylight has lower intensity, less chroma and a cooler spectrum. Operate
+// on the original linear texture, before adding any colored local light.
+float3 shadeColor(float3 base,float amount) {
+    float gray=dot(base,float3(.2126f,.7152f,.0722f));
+    float3 ambient=mix(base,float3(gray),.26f)*float3(.69f,.76f,.98f);
+    return mix(base,ambient,saturate(amount));
+}
+
 kernel void resolve(constant Uniforms &u [[buffer(0)]],device const Voxel *grid [[buffer(1)]],
                     depth2d<float,access::read> zbuf [[texture(0)]],
                     texture2d<float,access::read_write> color [[texture(1)]],
@@ -724,21 +833,37 @@ kernel void resolve(constant Uniforms &u [[buffer(0)]],device const Voxel *grid 
     float4 g=geom.read(q), src=color.read(p);
     int view=int(u.settings.z);
     bool covered=g.w>0 && abs(g.w-dist)<max(.06f,.015f*dist);
-    // At a foreground silhouette the closest low-res sample can be on the
-    // background. Search adjacent samples for the same geometric plane.
-    if(!covered && view==0 && dist<min(18.f,u.origin.w) && u.settings.x<100) {
-        float best=.004f+dist*.001f;
-        uint2 pivot=q;
+    // Reconstruct the lighting signal at native resolution. The traces
+    // sample snapped pixel centers, so even at 63% their spacing is not
+    // uniform. Match the receiver plane before interpolating shadow coverage.
+    float4 linearLight=0;
+    float linearWeight=0;
+    if(view==0 && u.settings.x<100 && dist<u.origin.w) {
+        float2 dims=float2(color.get_width(),color.get_height());
+        float2 stride=dims/float2(size);
+        float2 center=floor((float2(q)+.5f)*stride);
+        float2 delta=float2(p)-center;
+        int2 next=select(int2(-1),int2(1),delta>=0);
+        float2 adjacent=floor((float2(q)+float2(next)+.5f)*stride);
+        float2 f=saturate(abs(delta)/max(abs(adjacent-center),1.f));
+        float best=-1;
+        int2 pivot=int2(q);
+        covered=false;
         for(int i=0;i<4;i++) {
-            int2 step=i<2?int2(i*2-1,0):int2(0,(i-2)*2-1);
-            uint2 k=uint2(clamp(int2(pivot)+step,int2(0),int2(size)-1));
+            int2 step=int2(i&1,i>>1);
+            float2 weight=select(1.f-f,f,step!=0);
+            float w=weight.x*weight.y;
+            if(w<.0001f) continue;
+            uint2 k=uint2(clamp(pivot+step*next,int2(0),int2(size)-1));
             float4 candidate=geom.read(k);
-            if(candidate.w<=0 || abs(candidate.w-dist)>.075f+.02f*dist) continue;
-            float2 dims=float2(color.get_width(),color.get_height());
-            float2 center=(floor((float2(k)+.5f)*dims/float2(size))+.5f)/dims;
-            float3 point=normalize(unpack(z,center,u))*candidate.w;
+            if(candidate.w<=0 || abs(candidate.w-dist)>.075f+.055f*dist) continue;
+            float2 sample=(floor((float2(k)+.5f)*stride)+.5f)/dims;
+            float3 point=normalize(unpack(z,sample,u))*candidate.w;
             float error=abs(dot(point-rel,candidate.xyz));
-            if(error<best) { best=error; q=k; g=candidate; covered=true; }
+            if(error>.0003f+.00012f*dist) continue;
+            if(w>best) { best=w; q=k; g=candidate; covered=true; }
+            linearLight+=light.read(k)*w;
+            linearWeight+=w;
         }
     }
     float2 info=meta.read(q).xy;
@@ -752,7 +877,9 @@ kernel void resolve(constant Uniforms &u [[buffer(0)]],device const Voxel *grid 
     else if(view==4) rgb=float3(info.y/u.origin.w);
     else if(view==5) rgb=float3(float(code%64)/u.tuning.x);
     else {
-        float4 centerLight=light.read(q),sum=centerLight;
+        float4 centerLight=light.read(q);
+        float4 aa=linearWeight>0 ? linearLight/linearWeight : centerLight;
+        float4 sum=aa;
         float total=1;
         if(u.settings.w>0) {
             for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
@@ -765,19 +892,36 @@ kernel void resolve(constant Uniforms &u [[buffer(0)]],device const Voxel *grid 
                 // Do not blur across discontinuities in solar visibility or
                 // high-contrast local shadows on a single flat receiver.
                 if(u.scatter.w>0) {
-                    float3 diff=abs(tap.rgb-centerLight.rgb);
-                    float edge=max(abs(tap.w-centerLight.w),.53f*max3(diff.x,diff.y,diff.z));
+                    float3 diff=abs(tap.rgb-aa.rgb);
+                    float edge=max(abs(tap.w-aa.w),.53f*max3(diff.x,diff.y,diff.z));
                     w*=1.f-.96f*smoothstep(.18f,.49f,edge);
                 }
                 sum+=tap*w; total+=w;
             }
         }
-        sum=mix(light.read(q),sum/total,u.tuning.y);
+        sum=mix(centerLight,sum/total,u.settings.w>0 ? u.tuning.y : 0.f);
         float3 base=linearRGB(src.rgb);
         float fade=(1-smoothstep(.78f*u.origin.w,u.origin.w,dist))*fogVisibility(rel,dist,u);
         float3 point=rel+u.camera.xyz-u.grid.xyz;
+        if(view==0 && g.y>.999f && dist<22.f && u.settings.x<100 && u.settings.w>0 &&
+           u.lights.x>0 && u.medium.x==0 && u.misc.z>0 && u.tuning.y>0) {
+            float coverage=contactCoverage(grid,u,point+float3(0,.0005f,0),rel,uv,z,
+                                           float2(color.get_width(),color.get_height()));
+            float change=max(0.f,sum.w-(1.f-coverage))*u.tuning.y;
+            sum.w-=change;
+            sum.rgb-=min(max(sum.rgb,0.f),float3(.19f,.18f,.16f)*change);
+        }
         float3 positive=max(sum.rgb,0.f);
-        float3 lit=base*(sum.w+.56f*sum.rgb);
+        // Reserve headroom only where the handheld source reaches the
+        // receiver. An occluded or rear-facing hand cannot dim a surface.
+        float hand=view==0 ? saturate(info.y) : 0.f;
+        float luminance=dot(base,float3(.22f,.69f,.09f));
+        float reserve=1.f-.74f*hand*smoothstep(.045f,.45f,luminance);
+        // The visibility channel excludes local lights and glass tint.
+        // Keep colored lamps independent from this daylight response.
+        float occluded=smoothstep(.01f,.84f,1.f-sum.w);
+        float3 shaded=shadeColor(base,occluded);
+        float3 lit=shaded*sum.w+base*.56f*(min(sum.rgb,0.f)+positive*reserve);
         float weight=(1-smoothstep(.04f,.27f,max3(src.r,src.g,src.b)))*
                      (1-smoothstep(10.f,16.f,dist))*volumeWeight(point);
         if(weight>0 && max3(positive.x,positive.y,positive.z)>.001f) {
@@ -791,6 +935,14 @@ kernel void resolve(constant Uniforms &u [[buffer(0)]],device const Voxel *grid 
             }
             float3 diffuse=darkDiffuse(grid,point,g.xyz,base);
             lit+=weight*diffuse*.21f*positive;
+        }
+        // Compress linear light BEFORE conversion to RGBA8. A single
+        // scale factor prevents a red or blue channel clipping in isolation.
+        float hot=max3(lit.r,lit.g,lit.b);
+        if(hot>.42f && hand>0) {
+            float knee=.42f+(hot-.42f)/(1.f+(hot-.42f)/.58f);
+            float originalPeak=max3(base.r,base.g,base.b)*saturate(sum.w);
+            lit*=mix(1.f,min(1.f,max(knee,originalPeak)/hot),hand);
         }
         if(info.y<0 && view==0) {
             float3 glint=spectrum(uint(-info.y-1.f));
@@ -811,11 +963,12 @@ kernel void resolve(constant Uniforms &u [[buffer(0)]],device const Voxel *grid 
 // Transparent water need not write depth. Intersect only the exposed top
 // planes of still source water. A waterfall is not a stack of horizontal planes.
 float waterHit(device const Voxel *grid,float3 o,float3 dir,float distance,constant Uniforms &u) {
-    if(u.medium.x>0 || u.scatter.z>u.scatter.w || dir.y>=-.04f || o.y<u.scatter.z+.88f) return -1;
-    float limit=min(distance+.025f,32.f);
-    int top=min(int(u.scatter.w),int(floor(o.y-.88f)));
+    constexpr float surface=8.f/9.f;
+    if(u.medium.x>0 || u.scatter.z>u.scatter.w || dir.y>=-.04f || o.y<u.scatter.z+surface) return -1;
+    float limit=min(distance+.015f/-dir.y,32.f);
+    int top=min(int(u.scatter.w),int(floor(o.y-surface)));
     for(int y=top;y>=int(u.scatter.z);--y) {
-        float t=(o.y-float(y)-.88f)/-dir.y;
+        float t=(o.y-float(y)-surface)/-dir.y;
         if(t>limit) break;
         int3 c=int3(floor(o+t*dir));
         if(!insideGrid(c)) break;
@@ -853,13 +1006,20 @@ kernel void scatterThin(constant Uniforms &u [[buffer(0)]],device const Voxel *g
     if(dist<.08f) return;
     float3 dir=rel/dist,view=-dir,origin=u.camera.xyz-u.grid.xyz;
     float3 p=origin+rel+dir*.016f;
-    uint kind=material(voxelAt(grid,int3(floor(p))));
-    if(u.scatter.x<0 && kind!=3) return;
+    uint receiver=voxelAt(grid,int3(floor(p)));
+    uint kind=material(receiver);
+    // Shadows cast by grass are optional. Receiving another object's
+    // shadow is independent. Depth in an empty voxel also covers nearby
+    // entities drawn after terrain. Solid terrain was already resolved.
+    bool cutout=kind==2 || kind==3 || kind==5;
+    bool receive=(!receiver || cutout) && (receiver&0x0f000000u)==0 &&
+                 u.lights.x>0 && u.misc.z>0 && u.medium.x==0;
+    if(u.scatter.x<0 && !receive) return;
     if(kind==4 || kind==6) kind=0;
     float water=waterHit(grid,origin,dir,dist,u);
     if(water>=0) { kind=4; p=origin+dir*water; dist=water; }
     if(dist>32 || !insideGrid(int3(floor(p)))) return;
-    if(kind==7 || (kind<2 && u.scatter.y<1)) return;
+    if(kind==7 || (!receive && kind<2 && u.scatter.y<1)) return;
     float4 src=color.read(px);
     float skinWeight=0;
     // Only apply the skin heuristic inside a visible avatar or villager bound.
@@ -880,20 +1040,27 @@ kernel void scatterThin(constant Uniforms &u [[buffer(0)]],device const Voxel *g
             if(skinWeight>.001f) { kind=6; break; }
         }
     }
-    if(kind<2 || (u.scatter.x<0 && kind!=3)) return;
+    if(kind<2 && !receive) return;
     float3 pos=p+u.grid.xyz;
     float3 sun=float3(-sin(u.camera.w),cos(u.camera.w),0);
     float day=saturate(sun.y*6.f)*u.quality.w*u.misc.z;
     float3 solar=day>0?beam(grid,pos,sun,32.f,u,true,false,true,kind==3).rgb:float3(0);
     float3 base=linearRGB(src.rgb);
-    if(kind==3 && u.lights.x>0 && (uint(u.medium.w)&2u) && day>0) {
-        // CUTOUT pixels are drawn after the terrain pass. Reuse the SSS
-        // visibility query so a stand of grass also receives nearby shade.
+    Voxel field=grid[voxelIndex(int3(floor(p)))];
+    if(receive && kind!=4 && day>0) {
         float fade=volumeWeight(p)*fogVisibility(dir*dist,dist,u)*(1-smoothstep(24.f,32.f,dist));
-        float blocked=1.f-max3(solar.r,solar.g,solar.b);
-        base*=1.f-.73f*day*fade*blocked;
+        float blocked=saturate(1.f-max3(solar.r,solar.g,solar.b));
+        // Respect the block light already in Minecraft's color. A lamp
+        // under a roof should still illuminate nearby objects.
+        float3 local=spectrum(field.rgb);
+        float fill=smoothstep(.08f,.94f,max3(local.r,local.g,local.b));
+        float shadow=day*fade*blocked*(1.f-.8f*fill);
+        base=shadeColor(base,shadow)*(1.f-.825f*shadow);
     }
-    if(u.scatter.x<0) { color.write(float4(srgb(base),src.a),px); return; }
+    if(u.scatter.x<0 || kind<2) {
+        if(receive && kind!=4) color.write(float4(srgb(base),src.a),px);
+        return;
+    }
     float3 n=float3(0,1,0);
     if(kind!=4) {
         uint2 dx=min(px+uint2(1,0),dims-1), dy=min(px+uint2(0,1),dims-1);
@@ -910,7 +1077,6 @@ kernel void scatterThin(constant Uniforms &u [[buffer(0)]],device const Voxel *g
     }
     float3 illumination=0;
     if(day>0) illumination=float3(1,.79f,.47f)*day*phase(n,view,sun)*solar;
-    Voxel field=grid[voxelIndex(int3(floor(p)))];
     if(u.features.y>0) for(int i=0;i<2;i++) {
         uint id=i==0?field.source:field.second;
         if(id==0) break;
@@ -920,7 +1086,7 @@ kernel void scatterThin(constant Uniforms &u [[buffer(0)]],device const Voxel *g
     }
     if(u.features.z>0) for(uint i=0;i<2;i++)
         if(u.handPos[i].w>0)
-            illumination+=4.f*scatteredPoint(grid,u,pos,n,view,u.handPos[i].xyz,u.handPos[i].w,u.handRGB[i].xyz);
+            illumination+=3.05f*scatteredPoint(grid,u,pos,n,view,u.handPos[i].xyz,u.handPos[i].w,handEnergy(u.handRGB[i].xyz));
     float3 scatterColor=kind==4 ? float3(.19f,.65f,.82f):
                         kind==6 ? float3(1,.34f,.19f):
                         kind==5 ? float3(.68f,.85f,.99f):float3(.95f,1,.34f);
@@ -1037,7 +1203,7 @@ kernel void waterVolume(constant Uniforms &u [[buffer(0)]],device const Voxel *g
         }
         if(u.features.z>0) for(int j=0;j<2;j++) {
             if(u.handPos[j].w>0)
-                energy+=.63f*waterLamp(grid,u,pos,dir,u.handPos[j].xyz,u.handPos[j].w,u.handRGB[j].xyz);
+                energy+=.63f*waterLamp(grid,u,pos,dir,u.handPos[j].xyz,u.handPos[j].w,handEnergy(u.handRGB[j].xyz));
         }
         scatter+=energy*weight;
         weight*=stepT;
@@ -1051,7 +1217,40 @@ kernel void waterVolume(constant Uniforms &u [[buffer(0)]],device const Voxel *g
     }
     volume.write(float4(scatter,column),px);
 }
+// Each quart of the biome grid carries two sRGB spectra plus density.
+// Local samples span all three axes, so an underground pool can differ from
+// the river above it. A second, wide 2D plane follows the ocean horizon.
+struct WaterType { float3 shallow, deep; float density; };
+WaterType waterType(device const uchar *coast,constant Uniforms &u,float3 at) {
+    WaterType tropical={float3(.005f,.49f,.455f),float3(.002f,.066f,.216f),1.f};
+    if(u.scatter.x<=0 || !(uint(u.optics.z)&8u)) return tropical;
+    device const uint2 *table=(device const uint2 *)(coast+65536);
+    bool sea=abs(at.y-u.scatter.y-.889f)<.06f;
+    float3 point=(sea ? at+u.grid.xyz+u.origin.xyz : at)*.25f-.5f;
+    int3 cell=int3(floor(point));
+    float3 f=fract(point);
+    f=f*f*(3.f-2.f*f);
+    float3 lo=0,hi=0;
+    float density=0,total=0;
+    for(int i=0;i<(sea?4:8);i++) {
+        int3 offset=int3(i&1,i>>2,(i>>1)&1);
+        float3 w=select(1.f-f,f,offset!=0);
+        float weight=w.x*w.z*(sea ? 1.f : w.y);
+        int3 k=cell+offset;
+        int2 horizontal=k.xz&63;
+        k=clamp(k,int3(0),int3(15));
+        uint2 colors=table[sea ? horizontal.x+horizontal.y*64 : 4096+k.x+16*k.z+256*k.y];
+        if(colors.x==0) continue;
+        lo+=weight*spectrum(colors.x);
+        hi+=weight*spectrum(colors.y);
+        density+=weight*float(colors.x>>24)*.01f;
+        total+=weight;
+    }
+    if(total<.001f) return tropical;
+    return WaterType{linearRGB(lo/total),linearRGB(hi/total),density/total};
+}
 kernel void waterApply(constant Uniforms &u [[buffer(0)]],
+                       device const uchar *coast [[buffer(1)]],
                        depth2d<float,access::read> depth [[texture(0)]],
                        texture2d<float,access::read_write> color [[texture(1)]],
                        texture2d<float,access::read> volume [[texture(2)]],
@@ -1079,7 +1278,465 @@ kernel void waterApply(constant Uniforms &u [[buffer(0)]],
     float4 src=color.read(px);
     float3 base=linearRGB(src.rgb);
     float3 wet=base*exp(-waterExtinction(u)*path)+light.rgb;
+    if(u.air.y>0 && (uint(u.optics.z)&8u) && u.scatter.x>0) {
+        float3 eye=u.camera.xyz-u.grid.xyz;
+        WaterType type=waterType(coast,u,eye+rel*(min(6.f,path*.5f)/max(.01f,dist)));
+        float3 trans=exp(-waterExtinction(u)*path*type.density);
+        float3 hue=mix(type.shallow,type.deep,smoothstep(2.f,16.f,path));
+        float sky=u.optics.w*u.quality.w*saturate(cos(u.camera.w)*5.f);
+        float3 fog=hue*(1.f-trans)*sky*.38f;
+        float3 tint=hue/max(.05f,max3(hue.x,hue.y,hue.z));
+        float3 colored=base*trans+light.rgb*mix(float3(1),tint,.39f)+fog;
+        wet=mix(wet,colored,u.air.y);
+    }
     // Preserve native far fog and avoid a hard divide at the surface.
     float weight=smoothstep(0.f,.45f,path)*mix(.4f,1.f,fogVisibility(rel,dist,u));
     color.write(float4(srgb(mix(base,wet,weight)),src.a),px);
+}
+
+// Atmosphere is evaluated after translucency, before the hand and HUD.
+// film = grade, sky, aerial scattering, bloom. air = local glow, water,
+// camera skylight, maximum enabled weight. World units are blocks.
+float luminanceLS(float3 rgb) { return dot(rgb,float3(.2126f,.7152f,.0722f)); }
+
+float airHash(int2 p) {
+    uint h=uint(p.x)*0xb5297a4du+uint(p.y)*0x68e31da4u;
+    h=(h^(h>>16))*0x7feb352du;
+    return float(h^(h>>15))*2.3283064e-10f;
+}
+// Smooth volume noise. Hash four corners together to avoid a large 3D
+// texture and keep the same world space volume for all camera rotations.
+float4 corners(uint seed) {
+    uint4 v=seed+uint4(0,0x85ebca6bu,0xc2b2ae35u,0x489e78a0u);
+    v=(v^(v>>16))*0x7feb352du;
+    v=(v^(v>>15))*0x846ca68bu;
+    return float4(v^(v>>16))*2.3283064e-10f;
+}
+float vapour(float3 p) {
+    int3 k=int3(floor(p));
+    uint seed=uint(k.x)*0x85ebca6bu+uint(k.y)*0xc2b2ae35u+uint(k.z)*0x27d4eb2du;
+    float3 f=fract(p);
+    f=f*f*(3-2*f);
+    float4 v=mix(corners(seed),corners(seed+0x27d4eb2du),f.z);
+    return mix(mix(v.x,v.y,f.x),mix(v.z,v.w,f.x),f.y);
+}
+float cloudBody(float3 p,float h,float humidity) {
+    float3 a=p*float3(.006f,.009f,.006f);
+    float weather=vapour(a+float3(8.1f,2.7f,4.f));
+    float lump=vapour(p*.018f+weather*.76f);
+    // A thin saturated base and a gradually narrowing condensation top.
+    float column=.52f*weather+.34f*lump+.19f*humidity;
+    return column-.386f-.20f*h*h-.19f*(1.f-smoothstep(.0f,.15f,h));
+}
+float densityAt(float3 p,float h,float humidity,float footprint) {
+    float shape=cloudBody(p,h,humidity);
+    if(shape<-.088f) return 0;
+    float billow=vapour(p.zxy*.043f);
+    float curl=vapour(p.yzx*.107f+.79f*billow);
+    float fine=vapour(p*.244f+.61f*curl);
+    float edge=.126f*(billow-.46f)+.081f*(curl-.56f)+.041f*(fine-.56f)*footprint;
+    return smoothstep(.0f,.19f,shape+edge)*smoothstep(0.f,.06f,h)*(1-smoothstep(.80f,1.f,h));
+}
+
+float4 cloudVolume(float3 v,float3 sun,constant Uniforms &u) {
+    if(v.y<=.038f || (uint(u.optics.z)&4u) || u.film.y<=0.f || u.misc.z==0 || u.medium.x!=0) return 0;
+    constexpr float bottom=186.f, thickness=58.f;
+    float3 eye=u.origin.xyz+u.camera.xyz;
+    float start=max(0.f,(bottom-eye.y)/v.y);
+    float end=min(2200.f,(bottom+thickness-eye.y)/v.y);
+    if(end<=start) return 0;
+    float clear=saturate(u.quality.w),humidity=1.f-clear;
+    float day=smoothstep(-.16f,.22f,sun.y);
+    float twilight=(1-smoothstep(.025f,.49f,abs(sun.y)))*smoothstep(-.25f,-.046f,sun.y);
+    float3 light=sun.y<-.135f ? -sun : sun;
+    float mu=dot(light,v);
+    float3 key=mix(float3(.013f,.021f,.047f),float3(1.f,.945f,.84f),day);
+    key=mix(key,float3(1.36f,.419f,.115f),twilight);
+    float3 ambient=mix(float3(.005f,.010f,.024f),float3(.256f,.353f,.51f),day);
+    ambient=mix(ambient,float3(.235f,.119f,.145f),twilight);
+    key*=mix(.14f,1.f,clear);
+    // Dual-lobe phase function, a forward peak with diffuse backscatter.
+    float phase=.63f+.21f*hg(mu,.55f)+.155f*hg(mu,-.23f);
+    float dt=(end-start)/22.f;
+    float footprint=1-smoothstep(350.f,980.f,start);
+    float3 drift=float3(.66f,0,.21f)*u.medium.z;
+    float3 base=eye+drift;
+    float3 radiance=0;
+    float trans=1;
+    for(int i=0;i<22;i++) {
+        float t=start+(float(i)+.5f)*dt;
+        float3 p=base+t*v;
+        float h=(p.y-bottom)/thickness;
+        float density=densityAt(p,h,humidity,footprint);
+        if(density<.0005f) continue;
+        // Shadow optical depth sampled toward the actual sun or moon.
+        float tau=0;
+        for(int j=0;j<4;j++) {
+            float offset=float(4<<j),s=h+offset*light.y/thickness;
+            if(s>=1.f || s<=0.f) break;
+            float shade=cloudBody(p+light*offset,s,humidity);
+            tau+=smoothstep(.0f,.185f,shade)*offset*.102f;
+        }
+        float sunlit=.76f*phase*exp(-tau)+.29f*exp(-.30f*tau)+.09f*exp(-.08f*tau);
+        float3 incoming=ambient*(.55f+.87f*h)+key*sunlit;
+        float stepT=exp(-density*.087f*dt);
+        radiance+=incoming*(trans*(1.f-stepT));
+        trans*=stepT;
+        if(trans<.012f) break;
+    }
+    float fade=smoothstep(.038f,.175f,v.y)*(1-smoothstep(1050.f,2200.f,start));
+    return float4(radiance,1.f-trans)*fade;
+}
+
+float3 daylightSky(float3 v,float3 sun,float clear) {
+    float horizon=exp(-6.f*max(v.y,0.f));
+    float facing=saturate(dot(v,sun));
+    float day=smoothstep(-.16f,.20f,sun.y);
+    float twilight=(1.f-smoothstep(.06f,.61f,abs(sun.y)))*smoothstep(-.23f,-.04f,sun.y);
+    float3 zenith=mix(float3(.0017f,.0045f,.016f),float3(.014f,.128f,.415f),day);
+    float3 edge=mix(float3(.015f,.026f,.069f),float3(.48f,.725f,.99f),day);
+    float3 dusk=mix(float3(.46f,.155f,.19f),float3(1.85f,.49f,.066f),facing*facing);
+    edge=mix(edge,dusk,twilight);
+    zenith=mix(zenith,float3(.037f,.065f,.24f),.86f*twilight);
+    float3 sky=mix(zenith,edge,horizon);
+    float3 solar=mix(float3(1,.89f,.65f),float3(1,.32f,.057f),twilight);
+    float halo=exp2(-8.f*(1-facing))*.105f+exp2(-78.f*(1-facing))*.74f;
+    sky+=day*solar*halo;
+    sky+=solar*day*2.6f*exp2(-1350.f*(1.f-facing));
+    return mix(float3(.81f,.90f,1.f)*(.012f+.32f*day+.07f*horizon*day),sky,clear);
+}
+
+// A quarter-size grid holds integrated incident light and a depth guide.
+// A separate texture captures hot pixels before the in-place color pass.
+kernel void sampleAir(constant Uniforms &u [[buffer(0)]],device const Voxel *grid [[buffer(1)]],
+                      depth2d<float,access::read> depth [[texture(0)]],
+                      texture2d<float,access::read> color [[texture(1)]],
+                      texture2d<half,access::write> field [[texture(2)]],
+                      texture2d<half,access::write> peaks [[texture(3)]],
+                      uint2 k [[thread_position_in_grid]]) {
+    uint2 dims=uint2(color.get_width(),color.get_height());
+    uint2 pixel=min(k*4+2,dims-1);
+    float2 uv=(float2(pixel)+.5f)/float2(dims);
+    float z=depth.read(pixel);
+    float3 ray=unpack(max(z,1.e-5f),uv,u);
+    float dist=min(length(ray),256.f);
+    float3 v=normalize(ray);
+    float3 sun=float3(-sin(u.camera.w),cos(u.camera.w),0);
+    float4 cloud=z==0 ? cloudVolume(v,sun,u) : float4(0);
+    float3 hot=0;
+    if(u.film.w>0.f) {
+        for(uint i=0;i<4;i++) {
+            uint2 q=min(k*4+uint2(i&1u,i>>1)*2+1,dims-1);
+            float3 c=color.read(q).rgb;
+            float peak=max3(c.r,c.g,c.b);
+            float strength=smoothstep(.72f,1.f,peak)*(.23f+.77f*saturate((peak-.74f)*4.f));
+            // A pale blue sky should not illuminate every silhouette.
+            if(depth.read(q)==0) strength*=smoothstep(.91f,.995f,min3(c.r,c.g,c.b));
+            hot+=c*c*strength*.25f;
+        }
+    }
+    peaks.write(half4(half3(hot),0.h),k);
+    float3 scatter=0;
+    float day=saturate(6.f*sun.y)*u.quality.w*u.misc.z;
+    bool shafts=u.film.z>0 && day>.01f && u.lights.x>0;
+    bool colored=u.air.x>0 && (u.features.x>0 || u.features.z>0);
+    if(u.medium.x==0 && (shafts || colored)) {
+        float3 eye=u.camera.xyz-u.grid.xyz;
+        float extent=min(24.f,dist);
+        float ds=extent/8.f;
+        float mu=saturate(dot(v,sun));
+        float phase=.37f+1.03f*mu*mu*mu*mu;
+        float3 key=mix(float3(1,.84f,.57f),float3(1,.43f,.15f),1.f-smoothstep(.04f,.55f,sun.y));
+        float jitter=.28f+.44f*blue(k,0,4).x;
+        for(int i=0;i<8;i++) {
+            float t=(float(i)+jitter)*ds;
+            float3 p=eye+t*v;
+            int3 c=int3(floor(p));
+            if(!insideGrid(c)) break;
+            Voxel cell=grid[voxelIndex(c)];
+            if(cell.data&0x80000000u) break;
+            float weight=ds*volumeWeight(p)*exp(-.036f*t);
+            if(shafts) {
+                float3 sunbeam=beam(grid,p+u.grid.xyz,sun,30.f,u,true,false,false).rgb;
+                scatter+=sunbeam*key*(.00185f*weight*phase*day*u.film.z);
+            }
+            if(colored && t<15.f) {
+                float3 energy=0;
+                if(u.features.x>0 && cell.source) {
+                    float3 spill=spectrum(cell.rgb);
+                    uint id=cell.source-1;
+                    float3 delta=float3(id&63u,id>>12,(id>>6)&63u)+.5f-p;
+                    energy=spill*spill*spill/(1.f+.49f*dot(delta,delta));
+                }
+                if(u.features.z>0) for(uint j=0;j<2;j++) {
+                    if(u.handPos[j].w<=0) continue;
+                    float3 delta=u.handPos[j].xyz-u.grid.xyz-p;
+                    float d2=dot(delta,delta);
+                    energy+=handEnergy(u.handRGB[j].xyz)*(.26f/(1+d2));
+                }
+                scatter+=energy*weight*u.air.x*.004f*(1-smoothstep(9.f,15.f,t));
+            }
+        }
+    }
+    // Sky samples have no opaque depth. Use its sign as a sky tag and
+    // carry cloud opacity alongside premultiplied in-scattered radiance.
+    float guide=z==0 ? -1.f-cloud.a : dist;
+    field.write(half4(half3(scatter+cloud.rgb*u.film.y),half(guide)),k);
+}
+
+kernel void diffuseBloom(constant Uniforms &u [[buffer(0)]],
+                         texture2d<half,access::sample> peaks [[texture(0)]],
+                         texture2d<half,access::write> glow [[texture(1)]],
+                         uint2 k [[thread_position_in_grid]]) {
+    constexpr sampler bilinear(coord::normalized,address::clamp_to_edge,filter::linear);
+    float2 unit=1.f/float2(peaks.get_width(),peaks.get_height());
+    float2 uv=(float2(k)+.5f)*unit;
+    half4 center=peaks.sample(bilinear,uv);
+    half3 light=.08h*center.rgb;
+    if(u.film.w>0) {
+        for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) {
+            float2 tap=float2(x,y);
+            half w=half(exp(-.40f*dot(tap,tap))*.084f);
+            light+=w*peaks.sample(bilinear,uv+tap*unit*1.47f).rgb;
+            light+=.56h*w*peaks.sample(bilinear,uv+tap*unit*4.14f).rgb;
+        }
+    }
+    glow.write(half4(light,center.a),k);
+}
+
+// Tone curves operate on the scene only. All earlier sources are already
+// display encoded, so decode once and roll off only the brightest highlights.
+float3 finishTone(float3 c,float amount) {
+    float l=luminanceLS(c);
+    float3 chroma=(c-l)*1.075f+l;
+    float3 p=max(float3(0),chroma)*mix(.91f,1.21f,smoothstep(.0f,.23f,l));
+    float3 mapped=p*(1.13f+.475f*p)/(1.f+.86f*p+.23f*p*p);
+    return mix(c,mapped,amount);
+}
+
+// Surface roughness is the derivative of moving smooth noise, in world
+// coordinates. Reduce the small ripples before their projected size aliases.
+float2 waterSlope(float2 p) {
+    int2 i=int2(floor(p));
+    float2 f=fract(p), a=f*f*f*(f*(f*6-15)+10);
+    float2 da=30.f*f*f*(1-f)*(1-f);
+    float u=airHash(i), v=airHash(i+int2(1,0)), w=airHash(i+int2(0,1)), x=airHash(i+1);
+    return da*float2(mix(v-u,x-w,a.y),mix(w-u,x-v,a.x));
+}
+
+float2 waves(float2 p,float t,float d) {
+    float2x2 spin=float2x2(float2(.8f,.6f),float2(-.6f,.8f));
+    float2 a=waterSlope(float2(.36f,.54f)*p+float2(.078f,-.12f)*t);
+    float2 b=waterSlope(spin*p*1.12f+float2(-.19f,.14f)*t+.35f*a);
+    float2 c=waterSlope(p*2.9f+float2(.14f,.32f)*t-.22f*b);
+    return .018f*a+.014f*(b*spin)*(1-smoothstep(22.f,68.f,d))+.009f*c*(1-smoothstep(6.f,24.f,d));
+}
+
+// Trace only nearby silhouettes. The reflected sky takes over gradually.
+float3 bankReflection(device const Voxel *grid,float3 pos,float3 dir,float3 sky,float day,
+                      bool filterGlass,thread float3 &filter) {
+    int3 cell=int3(floor(pos)),step=select(int3(-1),int3(1),dir>=0);
+    float3 inv=1.f/max(abs(dir),float3(.00001f));
+    float3 edge=select(fract(pos),1.f-fract(pos),dir>=0)*inv;
+    // Use the existing shoreline traversal. Only glass in front of the
+    // reflected object contributes, and a pane filters once per struck cell.
+    float enter=0.f;
+    for(int i=0;i<=16 && insideGrid(cell);i++) {
+        float t=min3(edge.x,edge.y,edge.z);
+        if(filterGlass && min(t,11.f)>enter+.00001f) {
+            uint w=grid[voxelIndex(cell)].data;
+            if(material(w)==1) {
+                if(w&0x80000000u) { filter=0; return sky; }
+                filter*=glassColor(w);
+            } else if(material(w)==6 && (w&0x800000u)) {
+                device const uint *mask=(device const uint *)(grid+262144)+65536+(w&0x7fffffu);
+                if(hitsMask(mask,pos-float3(cell),dir,enter,min(t,11.f))) filter*=glassColor(mask[0]);
+            }
+        }
+        if(t>11.f || i==16) break;
+        bool3 axes=edge<=t+.00001f;
+        cell+=select(int3(0),step,axes);
+        if(!insideGrid(cell)) break;
+        edge+=select(float3(0),inv,axes);
+        enter=t;
+        Voxel hit=grid[voxelIndex(cell)];
+        uint word=hit.data, power=(word>>24)&15u;
+        if((word&0x80000000u) || material(word)==2 || power) {
+            float3 normal=-float3(select(int3(0),step,axes));
+            float3 diffuse=material(word)==2 ? float3(.065f,.13f,.024f) :
+                darkDiffuse(grid,pos+t*dir,normal,float3(.105f));
+            float3 color=diffuse*(.035f+day*.62f);
+            if(power) color+=spectrum(word)*(float(power)/15.f)*.85f;
+            return mix(sky,color,(1-smoothstep(5.f,11.f,t))*volumeWeight(pos+t*dir));
+        }
+    }
+    return sky;
+}
+
+// A chart extends ocean water beyond the detailed local voxel volume.
+// The chart stores real water depths, never infers water from a blue pixel.
+uint coastIndex(int2 p) { return uint((p.x&255)+((p.y&255)<<8)); }
+float filteredDepth(device const uchar *coast,float2 p,float depth) {
+    int2 corner=int2(floor(p-.5f));
+    float2 f=fract(p-.5f);
+    float total=0.f;
+    for(int i=0;i<4;i++) {
+        int2 step=int2(i&1,i>>1);
+        float2 w=select(1-f,f,step!=0);
+        float h=float(coast[coastIndex(corner+step)]);
+        // Sample across adjoining water columns only, never onto dry land.
+        total+=w.x*w.y*(h>0.f ? h : depth);
+    }
+    return total;
+}
+float3 tropical(device const Voxel *grid,device const uchar *coast,constant Uniforms &u,
+                float3 eye,float3 v,float3 scene,float3 floorColor,float3 sun,
+                float day,float clear,thread float &distance) {
+    constexpr float surface=8.f/9.f;
+    float t=waterHit(grid,eye,v,distance,u);
+    float depth=0, coverage=0;
+    if(t>0) {
+        float3 at=eye+v*t;
+        int3 k=int3(floor(at));
+        for(int i=0;i<16;i++) {
+            if(!waterCell(voxelAt(grid,k-int3(0,i,0)))) break;
+            depth+=1;
+        }
+        coverage=volumeWeight(at)*(1-smoothstep(24.f,32.f,t));
+    }
+    if(u.scatter.x>0 && eye.y>u.scatter.y+surface) {
+        float ocean=(eye.y-u.scatter.y-surface)/-v.y;
+        if(ocean<=distance+.02f/-v.y && (t<0 || abs(ocean-t)<.075f)) {
+            float2 absolute=eye.xz+u.grid.xz+u.origin.xz+ocean*v.xz;
+            int2 k=int2(floor(absolute));
+            float span=max(abs(ocean*v.x),abs(ocean*v.z));
+            float mapped=float(coast[coastIndex(k)]);
+            if(mapped>0 && span<112) {
+                t=ocean;
+                depth=filteredDepth(coast,absolute,mix(mapped,depth,coverage));
+                coverage=1-smoothstep(88.f,112.f,span);
+            }
+        }
+    }
+    if(t<=0 || coverage<=0) return scene;
+    float3 at=eye+v*t;
+    float exposure=max(u.air.z,smoothstep(.0f,.15f,max3(scene.r,scene.g,scene.b))*.68f);
+    float visibility=coverage*fogVisibility(v*t,t,u)*u.air.y*exposure;
+    if(visibility<.001f) return scene;
+    float2 p=at.xz+u.grid.xz+u.origin.xz;
+    float2 slope=waves(p,u.medium.z,t);
+    float3 n=normalize(float3(slope.x,1.f,slope.y));
+    float3 reflection=reflect(v,n);
+    reflection.y=abs(reflection.y);
+    float grazing=1.f-saturate(-dot(n,v));
+    float fresnel=.028f+.48f*grazing*grazing*grazing*grazing*grazing;
+    float3 env=daylightSky(reflection,sun,clear);
+    float3 reflectedFilter=1.f;
+    bool dyed=u.features.w>0 && volumeWeight(at)>0;
+    if(t<24.f && (fresnel>.038f || dyed)) {
+        float3 bank=bankReflection(grid,at+float3(0,.13f,0),reflection,env,day,dyed,reflectedFilter);
+        float fade=1-smoothstep(15.f,24.f,t);
+        reflectedFilter=mix(float3(1),reflectedFilter,fade*volumeWeight(at));
+        env=mix(env,bank,fade*smoothstep(.038f,.10f,fresnel));
+    }
+    env=min(env,float3(1.23f));
+    float glint=exp2(-910.f*(1.f-saturate(dot(reflection,sun))))*day*clear;
+    // Refraction limits the distance through a shallow column at grazing
+    // angles. Recover some of the opaque bottom before vanilla blends blue.
+    float path=(depth-1.f+surface)*rsqrt(1.f-.5625f*(1.f-v.y*v.y));
+    // At the shore the surface cell may be several blocks in front of
+    // the visible coral. Align attenuation to the actual submerged ray.
+    if(t<21.f) {
+        float travel=waterLength(grid,at+v*.003f,v,16.f);
+        float vertical=travel*-v.y;
+        float factor=.86f*(1-smoothstep(12.f,21.f,t))*volumeWeight(at)*smoothstep(.17f,.52f,-v.y);
+        path=mix(path,max(.10f,vertical)*rsqrt(1.f-.5625f*(1.f-v.y*v.y)),factor);
+    }
+    WaterType type=waterType(coast,u,at);
+    path*=type.density;
+    float deep=smoothstep(1.f,12.f,path);
+    float sky=day*(.50f+.50f*clear)*(.32f+.68f*smoothstep(.02f,.55f,sun.y));
+    float3 tint=mix(type.shallow,type.deep,deep);
+    float3 body=tint*(.019f+sky*u.air.z);
+    // Dampen the open-water color under overhangs and distant tree shade.
+    float light=dot(scene,float3(.2f,.6f,.2f));
+    body*=mix(.47f,1.f,smoothstep(.002f,.068f,light));
+    float3 trans=exp(-float3(.89f,.34f,.32f)*path);
+    float3 bottom=mix(scene,floorColor,.59f*u.optics.w*(1-smoothstep(3.f,14.f,t)));
+    float caustic=ripple(p+v.xz*path*.75f,u.medium.z);
+    float3 water=bottom*trans*(1.f+.24f*caustic*sky)+body*(1.f-trans);
+    water=mix(water,scene,.15f+.18f*(1.f-sky));
+    water=mix(water,env*reflectedFilter,fresnel*u.air.z)
+          +reflectedFilter*float3(1,.83f,.55f)*.14f*glint*u.air.z;
+    distance=mix(distance,min(distance,t),coverage);
+    return mix(scene,water,visibility);
+}
+
+kernel void finishWorld(constant Uniforms &u [[buffer(0)]],device const Voxel *grid [[buffer(1)]],
+                        device const uchar *coast [[buffer(2)]],
+                        depth2d<float,access::read> depth [[texture(0)]],
+                        texture2d<float,access::read_write> color [[texture(1)]],
+                        texture2d<half,access::sample> glow [[texture(2)]],
+                        texture2d<half,access::read> field [[texture(3)]],
+                        texture2d<float,access::read> seaFloor [[texture(4)]],
+                        uint2 pixel [[thread_position_in_grid]]) {
+    constexpr sampler smoothTap(coord::normalized,address::clamp_to_edge,filter::linear);
+    float2 uv=(float2(pixel)+.5f)/float2(color.get_width(),color.get_height());
+    float z=depth.read(pixel);
+    float3 rel=unpack(max(z,1.e-5f),uv,u);
+    float d=min(length(rel),256.f);
+    float3 v=normalize(rel);
+    float4 original=color.read(pixel);
+    float3 scene=linearRGB(original.rgb);
+    float3 sun=float3(-sin(u.camera.w),cos(u.camera.w),0);
+    float day=smoothstep(-.16f,.2f,sun.y);
+    float dusk=1-smoothstep(.02f,.51f,abs(sun.y));
+    float clear=saturate(u.quality.w);
+    float4 bloom=float4(glow.sample(smoothTap,uv));
+    float3 sky=0;
+    float disc=0;
+    if(u.medium.x==0 && u.misc.z>0) {
+        float3 eye=u.camera.xyz-u.grid.xyz;
+        if(z==0 && u.film.y>0) {
+            sky=daylightSky(v,sun,clear);
+            // Keep the original square disk, lunar texture and phase.
+            float white=min3(original.r,original.g,original.b);
+            float moon=smoothstep(.975f,.994f,-dot(v,sun))*smoothstep(.09f,.27f,white);
+            disc=max(moon,smoothstep(.925f,.997f,white));
+            scene=mix(scene,sky,.98f*u.film.y*(1-disc)*smoothstep(-.16f,.02f,v.y));
+        }
+        if(u.air.y>0 && v.y<-.001f) {
+            float3 bottom=u.optics.w>0 ? linearRGB(seaFloor.read(pixel).rgb) : scene;
+            scene=tropical(grid,coast,u,eye,v,scene,bottom,sun,day,clear,d);
+        }
+        if(z>0 && u.film.z>0) {
+            float haze=1-exp(-max(d-9.f,0.f)*(.005f+.005f*dusk+.009f*(1-clear)));
+            float3 hazeTint=mix(float3(.28f,.51f,.86f),float3(.86f,.28f,.122f),dusk*.85f);
+            hazeTint=mix(float3(.019f,.034f,.08f),hazeTint,day);
+            scene=mix(scene,hazeTint,saturate(haze*u.film.z*u.air.z*.54f*smoothstep(8.f,34.f,d))*fogVisibility(rel,d,u));
+        }
+    }
+    if(u.medium.x==0 && (u.film.z>0 || u.air.x>0 || (u.film.y>0 && z==0))) {
+        float2 q=(float2(pixel)-2.f)*.25f;
+        int2 a=int2(floor(q)),hi=int2(field.get_width(),field.get_height())-1;
+        float2 f=fract(q);
+        float3 light=0; float sum=0;
+        for(int i=0;i<4;i++) {
+            int2 step=int2(i&1,i>>1);
+            float4 b=float4(field.read(uint2(clamp(a+step,int2(0),hi))));
+            float2 w=select(1-f,f,step!=0);
+            if((z==0)!=(b.w<0)) continue;
+            if(b.w<0) {
+                b.rgb=(b.rgb-sky*(-1.f-b.w)*u.film.y)*(1-disc);
+                b.w=d;
+            }
+            float delta=min(24.f,b.w)-min(24.f,d);
+            float weight=w.x*w.y/(1.f+delta*delta*3);
+            light+=b.rgb*weight; sum+=weight;
+        }
+        scene+=light/max(.15f,sum);
+    }
+    scene+=bloom.rgb*u.film.w*.29f;
+    float3 result=finishTone(scene,u.film.x);
+    color.write(float4(srgb(result),original.a),pixel);
 }
